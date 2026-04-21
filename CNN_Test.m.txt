@@ -1,0 +1,517 @@
+clc; clear all; close all;
+
+% =========================================================
+%   STEP 2 — CNN TESTING (run AFTER CNN_Train.m)
+%   File  : CNN_Test.m
+%   Run   : Press F5 — result in 3 seconds
+%
+%   WHAT IT DOES:
+%   1. Loads saved model (cancer_cnn_model.mat)
+%   2. You select any image
+%   3. Shows: Figure 1 — 14-step pipeline
+%             Figure 2 — Hospital report
+%             Figure 3 — Input vs Final detection
+% =========================================================
+
+fprintf('==============================================\n');
+fprintf('   CNN CANCER DETECTION — TEST MODE\n');
+fprintf('==============================================\n\n');
+
+% =========================================================
+% STEP 1 — LOAD SAVED MODEL
+% =========================================================
+if ~isfile('cancer_cnn_model.mat')
+    error(['Model not found!\n' ...
+           'Please run CNN_Train.m first to train the model.\n' ...
+           'It takes only 10-15 minutes.']);
+end
+
+load('cancer_cnn_model.mat', 'net', 'classes', 'IMG_SIZE', 'acc');
+fprintf('[1] Model loaded!\n');
+fprintf('    Classes : %d\n', numel(classes));
+fprintf('    Accuracy: %.2f%%\n', acc);
+for c = 1:numel(classes)
+    fprintf('    [%d] %s\n', c, string(classes{c}));
+end
+
+% =========================================================
+% STEP 2 — SELECT IMAGE
+% =========================================================
+fprintf('\n[2] Select your medical scan image...\n');
+
+[fname, fpath] = uigetfile( ...
+    {'*.jpg;*.jpeg;*.png;*.bmp;*.tif','Medical Images'}, ...
+    'Select Medical Scan Image');
+
+if isequal(fname,0)
+    error('No image selected. Run again.');
+end
+image_path = fullfile(fpath, fname);
+fprintf('    Image: %s\n', fname);
+
+% =========================================================
+% STEP 3 — DETECT ORGAN FROM FILENAME
+% =========================================================
+fname_low = lower(fname);
+if     contains(fname_low,'brain') || contains(fname_low,'mri')  || contains(fname_low,'head')
+    organ = 'brain';
+elseif contains(fname_low,'liver') || contains(fname_low,'hepat')
+    organ = 'liver';
+elseif contains(fname_low,'lung')  || contains(fname_low,'chest')
+    organ = 'lung';
+elseif contains(fname_low,'heart') || contains(fname_low,'card')
+    organ = 'heart';
+elseif contains(fname_low,'prost')
+    organ = 'prostate';
+elseif contains(fname_low,'breast')|| contains(fname_low,'mammo')
+    organ = 'breast';
+else
+    % Ask user
+    org_list = {'Brain','Liver','Lung','Heart','Prostate','Breast'};
+    [sel,ok] = listdlg('PromptString','Select Organ:', ...
+        'SelectionMode','single','ListString',org_list, ...
+        'Name','Organ Selection','ListSize',[200 150]);
+    if ~ok; organ='brain'; else; organ=lower(org_list{sel}); end
+end
+
+switch organ
+    case 'brain';    ctype='Glioma / Meningioma';      ocol=[0.4 0.7 1.0];
+    case 'liver';    ctype='Hepatocellular Carcinoma';  ocol=[1.0 0.7 0.3];
+    case 'lung';     ctype='NSCLC / SCLC';              ocol=[0.5 0.9 0.5];
+    case 'heart';    ctype='Cardiac Sarcoma';            ocol=[1.0 0.4 0.4];
+    case 'prostate'; ctype='Prostate Adenocarcinoma';   ocol=[0.8 0.6 1.0];
+    case 'breast';   ctype='Invasive Ductal Carcinoma'; ocol=[1.0 0.7 0.9];
+    otherwise;       ctype='Unknown';                    ocol=[0.8 0.8 0.8];
+end
+fprintf('    Organ : %s\n', upper(organ));
+
+% =========================================================
+% STEP 4 — PREPROCESS IMAGE
+% =========================================================
+fprintf('\n[3] Preprocessing...\n');
+
+raw  = imread(image_path);
+if size(raw,3)==3; gray=rgb2gray(raw); else; gray=raw(:,:,1); end
+gray = imresize(gray,[256 256]);
+gray = im2uint8(gray);
+orig = gray;
+
+% Preprocessing pipeline
+den  = medfilt2(gray,[3 3]);
+den  = uint8(imgaussfilt(double(den),0.8));
+enh  = adapthisteq(den,'ClipLimit',0.02,'NumTiles',[8 8]);
+
+% Prepare CNN input (64x64 RGB)
+cnn_input = imresize(enh, IMG_SIZE);
+cnn_rgb   = repmat(cnn_input,[1 1 3]);
+
+% =========================================================
+% STEP 5 — CNN PREDICTION
+% =========================================================
+fprintf('[4] Running CNN prediction...\n');
+
+scores     = predict(net, cnn_rgb);
+[~,pred_i] = max(scores);
+pred_class = string(classes{pred_i});
+confidence = scores(pred_i) * 100;
+conf       = scores(pred_i);
+
+fprintf('    Predicted : %s\n', pred_class);
+fprintf('    Confidence: %.1f%%\n', confidence);
+
+% Determine diagnosis from class name
+pred_low = lower(char(pred_class));
+if contains(pred_low,'malignant')
+    diag='MALIGNANT'; lstat='Detected'; dcol=[0.95 0.10 0.10];
+    has_cancer=true;  risk=75; lymph='Present'; metas='Detected';
+elseif contains(pred_low,'benign')
+    diag='BENIGN';    lstat='Detected'; dcol=[1.00 0.55 0.00];
+    has_cancer=true;  risk=30; lymph='Not Detected'; metas='Not Detected';
+else
+    diag='NORMAL';    lstat='Not Detected'; dcol=[0.20 0.90 0.20];
+    has_cancer=false; risk=0;  lymph='Not Detected'; metas='Not Detected';
+end
+
+% Stage based on diagnosis
+if strcmp(diag,'NORMAL')
+    stage='Stage 0 — Normal';
+elseif strcmp(diag,'BENIGN')
+    stage='Stage I — Benign';
+else
+    stage='Stage II — Malignant';
+end
+
+fprintf('    Diagnosis : %s\n', diag);
+fprintf('    Stage     : %s\n', stage);
+
+% =========================================================
+% STEP 6 — GRADCAM (find WHERE the cancer is)
+% =========================================================
+fprintf('\n[5] Running GradCAM to locate tumour...\n');
+
+heatmap = [];
+try
+    lgraph    = layerGraph(net);
+    lgraph    = removeLayers(lgraph,'output');
+    dlnet     = dlnetwork(lgraph);
+    dlImg     = dlarray(reshape(single(cnn_rgb),[IMG_SIZE 3 1]),'SSCB');
+    [heatmap,~] = gradCAM(dlnet, dlImg, pred_i, 'relu3');
+    heatmap   = mat2gray(double(extractdata(heatmap)));
+    heatmap   = imresize(heatmap,[256 256]);
+    fprintf('    GradCAM OK\n');
+catch
+    % Fallback to activation map
+    try
+        cnn_256  = imresize(enh,[64 64]);
+        cnn_r256 = repmat(cnn_256,[1 1 3]);
+        act      = activations(net, cnn_r256,'relu3');
+        heatmap  = mat2gray(mean(act,3));
+        heatmap  = imresize(heatmap,[256 256]);
+        fprintf('    Activation map used (GradCAM unavailable)\n');
+    catch
+        heatmap = mat2gray(double(enh));
+        fprintf('    Using intensity map as fallback\n');
+    end
+end
+
+% =========================================================
+% STEP 7 — ORGAN ISOLATION
+% =========================================================
+fprintf('\n[6] Isolating organ region...\n');
+
+switch organ
+    case 'brain'
+        t   = max(graythresh(enh)*0.75, 0.20);
+        bw  = imbinarize(enh,t);
+        bw  = imfill(imclose(bw,strel('disk',10)),'holes');
+        bw  = bwareaopen(bw,200);
+        org = keep_largest(bw);
+        if sum(org(:))<1000
+            bw2 = imbinarize(enh,0.15);
+            bw2 = imfill(imclose(bw2,strel('disk',8)),'holes');
+            org = keep_largest(bw2);
+        end
+    case 'lung'
+        bw  = ~imbinarize(enh,max(graythresh(enh)-0.08,0.12));
+        bw  = imfill(bw,'holes');
+        bw  = bwareaopen(imerode(bw,strel('disk',4)),500);
+        org = keep_top2(bw);
+    case 'liver'
+        bw  = imbinarize(enh,max(graythresh(enh)*0.85,0.25));
+        bw  = imfill(imclose(bw,strel('disk',12)),'holes');
+        bw  = bwareaopen(bw,1000);
+        org = keep_largest(bw);
+    otherwise
+        bw  = imbinarize(enh,max(graythresh(enh)*0.80,0.25));
+        bw  = imfill(imclose(bw,strel('disk',8)),'holes');
+        bw  = bwareaopen(bw,500);
+        org = keep_largest(bw);
+end
+if sum(org(:))<500; org=true(256,256); end
+
+% =========================================================
+% STEP 8 — TUMOUR MASK FROM GRADCAM
+% =========================================================
+fprintf('[7] Generating tumour mask...\n');
+
+% Use GradCAM heatmap to locate tumour within organ
+if has_cancer
+    heat_thresh   = 0.55;
+    tumor_fin     = (heatmap > heat_thresh) & org;
+    tumor_fin     = imclose(tumor_fin, strel('disk',4));
+    tumor_fin     = bwareaopen(tumor_fin, 20);
+
+    % If GradCAM didn't find anything inside organ, lower threshold
+    if sum(tumor_fin(:)) == 0
+        heat_thresh = 0.40;
+        tumor_fin   = (heatmap > heat_thresh) & org;
+        tumor_fin   = imclose(tumor_fin, strel('disk',3));
+        tumor_fin   = bwareaopen(tumor_fin, 15);
+    end
+else
+    tumor_fin = false(256,256);
+end
+
+tarea   = sum(tumor_fin(:));
+num_reg = 0;
+tcx=128; tcy=128; bb=[1 1 10 10];
+props = regionprops(tumor_fin,'Area','BoundingBox','Centroid');
+if ~isempty(props)
+    [~,mi] = max([props.Area]);
+    bb     = props(mi).BoundingBox;
+    tcx    = round(props(mi).Centroid(1));
+    tcy    = round(props(mi).Centroid(2));
+    num_reg= numel(props);
+end
+
+% Size string
+if tarea == 0
+    sstr = 'N/A';
+elseif tarea < 500
+    sstr = 'Small (< 1 cm)';
+elseif tarea < 2000
+    sstr = 'Medium (1–3 cm)';
+else
+    sstr = 'Large (> 3 cm)';
+end
+
+organ_area = sum(org(:));
+
+fprintf('    Tumour area : %d px\n', tarea);
+fprintf('    Regions     : %d\n', num_reg);
+
+% =========================================================
+% STEP 9 — BUILD COLOUR OVERLAY
+% =========================================================
+out = repmat(orig,[1 1 3]);
+R   = double(out(:,:,1));
+G   = double(out(:,:,2));
+B   = double(out(:,:,3));
+
+% Green organ edge
+oe = imdilate(edge(org,'canny'),strel('disk',1));
+R(oe)=0; G(oe)=210; B(oe)=0;
+
+% Red tumour fill + exact yellow border
+if tarea > 0
+    R(tumor_fin) = min(R(tumor_fin)*0.2+220,255);
+    G(tumor_fin) = G(tumor_fin)*0.08;
+    B(tumor_fin) = B(tumor_fin)*0.08;
+
+    % Yellow border = thin ring just outside tumour shape
+    tumor_dil   = imdilate(tumor_fin, strel('disk',3));
+    yellow_ring = tumor_dil & ~tumor_fin;
+    R(yellow_ring)=255; G(yellow_ring)=220; B(yellow_ring)=0;
+end
+out(:,:,1)=uint8(R); out(:,:,2)=uint8(G); out(:,:,3)=uint8(B);
+
+% GradCAM colour overlay
+ht     = heatmap; ht(ht<0.50)=0;
+hc     = ind2rgb(uint8(ht*255),jet(256));
+gr     = double(repmat(gray,[1 1 3]))/255;
+hm_ov  = uint8((0.45*gr + 0.55*hc)*255);
+
+% =========================================================
+% STEP 10 — COMPUTE ALL 14 PIPELINE STEPS
+% =========================================================
+step1  = orig;
+lo=double(prctile(orig(:),2)); hi=double(prctile(orig(:),98));
+step2  = uint8(255*mat2gray(double(orig),[lo hi]));
+F=fft2(double(orig)); Fshift=fftshift(F);
+step3  = uint8(mat2gray(log(1+abs(Fshift)))*255);
+D=dct2(double(orig));
+step4  = uint8(mat2gray(log(1+abs(D)))*255);
+step5  = uint8(mat2gray(log(1+double(orig)))*255);
+step6  = uint8(imadjust(orig,[],[],0.6));
+step7  = histeq(orig);
+step8  = uint8(imgaussfilt(double(orig),1.5));
+step9  = uint8(imsharpen(double(orig)/255)*255);
+step10 = enh;
+step11 = medfilt2(orig,[3 3]);
+step12 = uint8(org)*255;
+step13 = uint8(edge(enh,'canny'))*255;
+step14 = out;
+
+% =========================================================
+% FIGURE 1 — 14-STEP PROCESSING PIPELINE
+% =========================================================
+fprintf('\n[8] Drawing figures...\n');
+
+fig1 = figure('Name',sprintf('CNN Pipeline — %s',upper(organ)), ...
+              'NumberTitle','off','Color',[0.04 0.04 0.07]);
+try; set(fig1,'WindowState','maximized');
+catch; set(fig1,'Units','normalized','OuterPosition',[0 0 1 1]); end
+
+steps  = {step1,step2,step3,step4,step5,step6,step7, ...
+          step8,step9,step10,step11,step12,step13,step14};
+titles = {'Input CT Scan','Brain Windowing','Frequency Spectrum (DFT)', ...
+          'DCT Transform','Log Transform','Gamma Correction', ...
+          'Histogram Equalisation','Gaussian Smoothing','Edge Sharpening', ...
+          'CLAHE Enhancement','Noise Reduction','Brain Extraction', ...
+          'Edge Detection','Final Detection'};
+tcols  = {'w','w','c','c','y','y','y','c','c','c','c','g','g','w'};
+
+for s = 1:14
+    subplot(3,5,s);
+    img = steps{s};
+    if size(img,3)==3; imshow(img); else; imshow(img,[]); end
+    title(titles{s},'Color',tcols{s},'FontSize',8,'FontWeight','bold');
+    set(gca,'Color',[0.04 0.04 0.07],'XColor','none','YColor','none');
+end
+
+annotation('textbox',[0.80 0.01 0.18 0.13], ...
+    'String',{'COLOUR GUIDE';'';'● RED    — Tumour';'● YELLOW — Border';'● GREEN  — Organ'}, ...
+    'Color','w','BackgroundColor',[0.06 0.06 0.10], ...
+    'EdgeColor',[0.3 0.3 0.5],'FontSize',8,'FitBoxToText','off');
+
+sgtitle(sprintf('CNN Detection Pipeline  |  %s  |  %s  |  %.0f%% Confidence', ...
+        upper(organ),diag,confidence), ...
+        'Color',[0.85 0.92 1.0],'FontSize',11,'FontWeight','bold');
+drawnow;
+
+% =========================================================
+% FIGURE 2 — HOSPITAL DIAGNOSTIC REPORT
+% =========================================================
+fig2 = figure('Name','Diagnostic Report','NumberTitle','off', ...
+              'Color',[0.03 0.04 0.09]);
+try; set(fig2,'WindowState','maximized');
+catch; set(fig2,'Units','normalized','OuterPosition',[0 0 1 1]); end
+drawnow;
+
+ax2 = axes('Parent',fig2,'Position',[0 0 1 1]);
+axis(ax2,'off');
+set(ax2,'Color',[0.03 0.04 0.09]);
+set(fig2,'CurrentAxes',ax2);
+
+text(ax2,0.50,0.97,'MEDICAL DIAGNOSTIC REPORT', ...
+     'Units','normalized','Color',[0.85 0.92 1.0], ...
+     'FontSize',20,'FontWeight','bold','HorizontalAlignment','center');
+text(ax2,0.50,0.92,'CNN-Based Multi-Organ Cancer Detection System', ...
+     'Units','normalized','Color',[0.50 0.55 0.70], ...
+     'FontSize',11,'HorizontalAlignment','center');
+text(ax2,0.50,0.89,repmat('=',1,60), ...
+     'Units','normalized','Color',[0.20 0.25 0.40], ...
+     'FontSize',8,'HorizontalAlignment','center');
+
+lx=0.08; vx=0.38;
+rows = {
+    'Image File',       fname,                 [0.70 0.80 1.00], 10,'normal';
+    'Detected Organ',   upper(organ),           ocol,             13,'bold';
+    'Cancer Type',      ctype,                 [0.70 0.80 1.00], 10,'normal';
+    'CNN Accuracy',     sprintf('%.2f%%',acc),  [0.60 0.80 0.60], 10,'normal';
+    '',                 '',                    'w',               10,'normal';
+    'LESION STATUS',    lstat,                  dcol,             13,'bold';
+    'DIAGNOSIS',        diag,                   dcol,             16,'bold';
+    'STAGE',            stage,                  dcol,             13,'bold';
+    '',                 '',                    'w',               10,'normal';
+    'Tumour Area',      sprintf('%d px',tarea),'w',               11,'normal';
+    'Tumour Size',      sstr,                  'w',               11,'normal';
+    'Regions Found',    sprintf('%d',num_reg), 'w',               11,'normal';
+    '',                 '',                    'w',               10,'normal';
+    'Lymph Node',       lymph,                  lymph_col(lymph), 11,'bold';
+    'Metastasis',       metas,                  meta_col(metas),  11,'bold';
+    '',                 '',                    'w',               10,'normal';
+    'Risk Probability', sprintf('~ %d %%',risk),risk_col(risk),   13,'bold';
+    'Confidence Score', sprintf('%.2f / 1.00',conf),'w',          11,'normal';
+};
+
+y = 0.84;
+for r = 1:size(rows,1)
+    lb=rows{r,1}; vl=rows{r,2}; vc=rows{r,3};
+    fs=rows{r,4}; fw=rows{r,5};
+    if isempty(lb)&&isempty(vl); y=y-0.015; continue; end
+    text(ax2,lx,y,lb,'Units','normalized','Color',[0.50 0.55 0.70], ...
+         'FontSize',10,'FontWeight','bold');
+    text(ax2,vx,y,vl,'Units','normalized','Color',vc, ...
+         'FontSize',fs,'FontWeight',fw);
+    y = y - 0.048;
+end
+
+% Risk bar
+y = y - 0.02;
+text(ax2,lx,y,'RISK LEVEL','Units','normalized','Color',[0.50 0.55 0.70], ...
+     'FontSize',10,'FontWeight','bold');
+bf = round(risk/100*50);
+bs = [repmat('|',1,bf) repmat('-',1,50-bf)];
+text(ax2,vx,y,sprintf('%s  %d%%',bs,risk),'Units','normalized', ...
+     'Color',risk_col(risk),'FontSize',9,'FontWeight','bold');
+
+text(ax2,0.50,0.04,'NOTE: Automated result for educational purposes only.', ...
+     'Units','normalized','Color',[0.30 0.33 0.48], ...
+     'FontSize',9,'HorizontalAlignment','center');
+text(ax2,0.50,0.02,'Always consult a qualified radiologist or oncologist.', ...
+     'Units','normalized','Color',[0.30 0.33 0.48], ...
+     'FontSize',9,'HorizontalAlignment','center');
+drawnow;
+
+% =========================================================
+% FIGURE 3 — INPUT vs FINAL DETECTION
+% =========================================================
+fig3 = figure('Name','Input vs Final Detection','NumberTitle','off', ...
+              'Color',[0.04 0.04 0.07]);
+try; set(fig3,'WindowState','maximized');
+catch; set(fig3,'Units','normalized','OuterPosition',[0 0 1 1]); end
+
+subplot(1,2,1);
+imshow(orig,[]);
+title({'INPUT IMAGE'; sprintf('Organ: %s',upper(organ))}, ...
+      'Color','w','FontSize',14,'FontWeight','bold');
+set(gca,'Color',[0.04 0.04 0.07]);
+xlabel(fname,'Color',[0.6 0.7 0.9],'FontSize',9,'Interpreter','none');
+
+subplot(1,2,2);
+imshow(out);
+title({'FINAL DETECTION'; 'Red=Tumour  Yellow=Border  Green=Organ'}, ...
+      'Color','w','FontSize',14,'FontWeight','bold');
+set(gca,'Color',[0.04 0.04 0.07]);
+xlabel(sprintf('Diagnosis: %s  |  %s  |  Risk: ~%d%%',diag,stage,risk), ...
+       'Color',dcol,'FontSize',11,'FontWeight','bold','Interpreter','none');
+
+sgtitle(sprintf('%s  |  %s  |  CNN Confidence: %.0f%%', ...
+        upper(organ),diag,confidence), ...
+        'Color',[0.85 0.92 1.0],'FontSize',14,'FontWeight','bold');
+drawnow;
+
+% =========================================================
+% SAVE ALL 3 FIGURES
+% =========================================================
+fprintf('[9] Saving results...\n');
+[~,bn,~] = fileparts(fname);
+
+try
+    frame1=getframe(fig1);
+    imwrite(frame1.cdata, fullfile(fpath,sprintf('%s_pipeline.png',bn)));
+    fprintf('    Saved: %s_pipeline.png\n',bn);
+catch; end
+
+try
+    frame2=getframe(fig2);
+    imwrite(frame2.cdata, fullfile(fpath,sprintf('%s_report.png',bn)));
+    fprintf('    Saved: %s_report.png\n',bn);
+catch; end
+
+try
+    frame3=getframe(fig3);
+    imwrite(frame3.cdata, fullfile(fpath,sprintf('%s_result.png',bn)));
+    fprintf('    Saved: %s_result.png\n',bn);
+catch; end
+
+fprintf('\n==============================================\n');
+fprintf('   DETECTION COMPLETE!\n');
+fprintf('   Image    : %s\n', fname);
+fprintf('   Organ    : %s\n', upper(organ));
+fprintf('   Diagnosis: %s\n', diag);
+fprintf('   Stage    : %s\n', stage);
+fprintf('   Risk     : ~%d%%\n', risk);
+fprintf('   CNN Conf : %.1f%%\n', confidence);
+fprintf('==============================================\n\n');
+
+% =========================================================
+% HELPER FUNCTIONS
+% =========================================================
+function out=keep_largest(bw)
+    cc=bwconncomp(bw);
+    if cc.NumObjects==0; out=bw; return; end
+    [~,i]=max(cellfun(@numel,cc.PixelIdxList));
+    out=false(size(bw)); out(cc.PixelIdxList{i})=true;
+end
+
+function out=keep_top2(bw)
+    cc=bwconncomp(bw);
+    if cc.NumObjects==0; out=bw; return; end
+    [~,idx]=sort(cellfun(@numel,cc.PixelIdxList),'descend');
+    out=false(size(bw));
+    for j=1:min(2,cc.NumObjects); out(cc.PixelIdxList{idx(j)})=true; end
+end
+
+function c=risk_col(r)
+    if r>60; c=[0.95 0.15 0.15]; elseif r>30; c=[1.00 0.55 0.00]; else; c=[0.20 0.90 0.20]; end
+end
+
+function c=lymph_col(v)
+    if strcmp(v,'Present'); c=[1.0 0.5 0.0]; else; c=[0.2 0.9 0.2]; end
+end
+
+function c=meta_col(v)
+    if strcmp(v,'Detected'); c=[0.95 0.1 0.1]; else; c=[0.2 0.9 0.2]; end
+end

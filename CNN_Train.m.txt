@@ -1,0 +1,257 @@
+clc; clear all; close all;
+
+% =========================================================
+%   STEP 1 — CNN TRAINING
+%   File : CNN_Train.m
+%   Run  : Press F5 — trains in 10-15 minutes on CPU
+%   Output: cancer_cnn_model.mat (saved model)
+%
+%   FOLDER STRUCTURE NEEDED in your mip folder:
+%   Brain_Normal\    ← put normal brain images here
+%   Brain_Benign\    ← put benign brain images here
+%   Brain_Malignant\ ← put malignant brain images here
+% =========================================================
+
+fprintf('==============================================\n');
+fprintf('   CNN TRAINING — MULTI ORGAN CANCER\n');
+fprintf('==============================================\n\n');
+
+% ── SETTINGS ──────────────────────────────────────────
+IMG_SIZE = [64 64];   % small = fast CPU training
+EPOCHS   = 10;
+BATCH    = 8;
+LR       = 0.001;
+% ──────────────────────────────────────────────────────
+
+% =========================================================
+% STEP 1 — FIND DATASET FOLDERS
+% =========================================================
+fprintf('[1] Searching for dataset folders...\n');
+
+% Accepted folder names (add your own folder names here if different)
+possible = {
+    'Brain_Normal',    'Brain_Benign',    'Brain_Malignant', ...
+    'brain_normal',    'brain_benign',    'brain_malignant', ...
+    'BrainNormal',     'BrainBenign',     'BrainMalignant',  ...
+    'Liver_Normal',    'Liver_Benign',    'Liver_Malignant', ...
+    'Lung_Normal',     'Lung_Benign',     'Lung_Malignant',  ...
+    'Normal',          'Benign',          'Malignant'
+};
+
+found = {};
+for i = 1:numel(possible)
+    if isfolder(possible{i})
+        found{end+1} = possible{i};
+    end
+end
+
+if numel(found) < 2
+    fprintf('\n  No folders found automatically!\n');
+    fprintf('  Please select your dataset folder manually:\n\n');
+    dataset_path = uigetdir('.','Select folder containing class subfolders');
+    if isequal(dataset_path,0)
+        error('No folder selected. Please run again.');
+    end
+else
+    dataset_path = '.';
+    fprintf('  Found %d class folders:\n', numel(found));
+    for i=1:numel(found)
+        n = numel(dir(fullfile(found{i},'*.jpg'))) + ...
+            numel(dir(fullfile(found{i},'*.png'))) + ...
+            numel(dir(fullfile(found{i},'*.bmp')));
+        fprintf('    [%d] %-25s — %d images\n', i, found{i}, n);
+    end
+end
+
+% =========================================================
+% STEP 2 — LOAD ALL IMAGES
+% =========================================================
+fprintf('\n[2] Loading images...\n');
+
+imds = imageDatastore(dataset_path, ...
+    'IncludeSubfolders', true, ...
+    'LabelSource',       'foldernames', ...
+    'FileExtensions',    {'.jpg','.jpeg','.png','.bmp','.tif'});
+
+% Remove empty labels (loose files not in subfolders)
+imds = subset(imds, imds.Labels ~= '');
+
+classes  = categories(imds.Labels);
+num_cls  = numel(classes);
+
+fprintf('  Total images : %d\n', numel(imds.Files));
+fprintf('  Total classes: %d\n', num_cls);
+fprintf('\n  Class breakdown:\n');
+for c = 1:num_cls
+    n = sum(imds.Labels == classes{c});
+    fprintf('    %-25s — %d images\n', string(classes{c}), n);
+end
+
+if numel(imds.Files) < 10
+    error('Not enough images! Need at least 10 images across folders.');
+end
+
+% =========================================================
+% STEP 3 — SPLIT TRAIN / VALIDATION
+% =========================================================
+fprintf('\n[3] Splitting dataset 70%% train / 30%% validation...\n');
+
+[imdsTrain, imdsVal] = splitEachLabel(imds, 0.70, 'randomized');
+fprintf('  Train : %d images\n', numel(imdsTrain.Files));
+fprintf('  Val   : %d images\n', numel(imdsVal.Files));
+
+% =========================================================
+% STEP 4 — DATA AUGMENTATION (increases dataset size)
+% =========================================================
+fprintf('\n[4] Setting up augmentation pipeline...\n');
+
+augmenter = imageDataAugmenter( ...
+    'RandXReflection',  true,     ...  % random horizontal flip
+    'RandRotation',     [-25 25], ...  % rotate ±25 degrees
+    'RandXTranslation', [-8 8],   ...  % shift left/right ±8px
+    'RandYTranslation', [-8 8]);       % shift up/down ±8px
+
+% Convert grayscale to RGB (CNN needs 3 channels)
+augTrain = augmentedImageDatastore(IMG_SIZE, imdsTrain, ...
+    'ColorPreprocessing', 'gray2rgb', ...
+    'DataAugmentation',   augmenter);
+
+augVal = augmentedImageDatastore(IMG_SIZE, imdsVal, ...
+    'ColorPreprocessing', 'gray2rgb');
+
+fprintf('  Augmentation ready\n');
+
+% =========================================================
+% STEP 5 — CNN ARCHITECTURE
+% =========================================================
+fprintf('\n[5] Building CNN architecture...\n');
+fprintf('  Input  : %dx%d (fast for CPU)\n', IMG_SIZE(1), IMG_SIZE(2));
+fprintf('  Classes: %d\n', num_cls);
+
+layers = [
+
+    % ── INPUT ──────────────────────────────────────────
+    imageInputLayer([IMG_SIZE 3], ...
+        'Name',          'input', ...
+        'Normalization', 'zerocenter')
+
+    % ── BLOCK 1: Edge Detection (16 filters) ──────────
+    convolution2dLayer(3, 16, 'Padding','same', 'Name','conv1')
+    batchNormalizationLayer('Name','bn1')
+    reluLayer('Name','relu1')
+    maxPooling2dLayer(2, 'Stride',2, 'Name','pool1')   % 64→32
+    dropoutLayer(0.20, 'Name','drop1')
+
+    % ── BLOCK 2: Shape Detection (32 filters) ─────────
+    convolution2dLayer(3, 32, 'Padding','same', 'Name','conv2')
+    batchNormalizationLayer('Name','bn2')
+    reluLayer('Name','relu2')
+    maxPooling2dLayer(2, 'Stride',2, 'Name','pool2')   % 32→16
+    dropoutLayer(0.25, 'Name','drop2')
+
+    % ── BLOCK 3: Tumour Pattern Detection (64 filters) ─
+    convolution2dLayer(3, 64, 'Padding','same', 'Name','conv3')
+    batchNormalizationLayer('Name','bn3')
+    reluLayer('Name','relu3')        % ← GradCAM uses this layer
+    maxPooling2dLayer(2, 'Stride',2, 'Name','pool3')   % 16→8
+    dropoutLayer(0.30, 'Name','drop3')
+
+    % ── CLASSIFIER ────────────────────────────────────
+    globalAveragePooling2dLayer('Name','gap')
+    fullyConnectedLayer(64,      'Name','fc1')
+    reluLayer('Name','relu_fc')
+    dropoutLayer(0.40,           'Name','drop_fc')
+    fullyConnectedLayer(num_cls, 'Name','fc_out')
+    softmaxLayer('Name','softmax')
+    classificationLayer('Name','output')
+];
+
+fprintf('  Architecture ready — %d layers\n', numel(layers));
+
+% =========================================================
+% STEP 6 — TRAINING OPTIONS
+% =========================================================
+options = trainingOptions('adam', ...
+    'InitialLearnRate',    LR,           ...
+    'MaxEpochs',           EPOCHS,       ...
+    'MiniBatchSize',       BATCH,        ...
+    'ValidationData',      augVal,       ...
+    'ValidationFrequency', 10,           ...
+    'Shuffle',             'every-epoch',...
+    'L2Regularization',    1e-4,         ...
+    'LearnRateSchedule',   'piecewise',  ...
+    'LearnRateDropFactor', 0.5,          ...
+    'LearnRateDropPeriod', 4,            ...
+    'Verbose',             true,         ...
+    'VerboseFrequency',    5,            ...
+    'Plots',               'training-progress', ...
+    'ExecutionEnvironment','cpu');
+
+% =========================================================
+% STEP 7 — TRAIN
+% =========================================================
+fprintf('\n[6] Training started — estimated 10-15 minutes...\n\n');
+fprintf('  Watch the Training Progress window!\n');
+fprintf('  When Accuracy reaches 80%%+ training is good.\n\n');
+
+tic;
+[net, info] = trainNetwork(augTrain, layers, options);
+elapsed = toc;
+
+fprintf('\n[DONE] Training finished in %.1f minutes!\n', elapsed/60);
+
+% =========================================================
+% STEP 8 — EVALUATE ACCURACY
+% =========================================================
+fprintf('\n[7] Evaluating on validation set...\n');
+
+pred    = classify(net, augVal);
+true_l  = imdsVal.Labels;
+acc     = mean(pred == true_l) * 100;
+
+fprintf('  Validation Accuracy: %.2f%%\n', acc);
+if acc >= 80
+    fprintf('  EXCELLENT! Model is ready to use.\n');
+elseif acc >= 65
+    fprintf('  GOOD. Model is acceptable for demo.\n');
+else
+    fprintf('  LOW accuracy. Consider more images or more epochs.\n');
+end
+
+% =========================================================
+% STEP 9 — SAVE MODEL
+% =========================================================
+save('cancer_cnn_model.mat', 'net', 'classes', 'IMG_SIZE', 'acc');
+fprintf('\n[SAVED] cancer_cnn_model.mat\n');
+
+% =========================================================
+% STEP 10 — CONFUSION MATRIX
+% =========================================================
+fig_cm = figure('Name','Confusion Matrix','Color',[0.06 0.06 0.09]);
+try; set(fig_cm,'WindowState','maximized');
+catch; set(fig_cm,'Units','normalized','OuterPosition',[0 0 1 1]); end
+
+confusionchart(true_l, pred, ...
+    'Title',         sprintf('CNN Results — Accuracy: %.2f%%', acc), ...
+    'FontSize',       10, ...
+    'RowSummary',    'row-normalized', ...
+    'ColumnSummary', 'column-normalized');
+
+try
+    frame = getframe(fig_cm);
+    imwrite(frame.cdata, 'confusion_matrix.png');
+    fprintf('[SAVED] confusion_matrix.png\n');
+catch
+end
+
+% =========================================================
+% FINAL MESSAGE
+% =========================================================
+fprintf('\n==============================================\n');
+fprintf('   TRAINING COMPLETE!\n');
+fprintf('   Accuracy  : %.2f%%\n', acc);
+fprintf('   Model file: cancer_cnn_model.mat\n');
+fprintf('\n   NEXT STEP:\n');
+fprintf('   Open CNN_Test.m\n');
+fprintf('   Press F5 to test any image!\n');
+fprintf('==============================================\n\n');
